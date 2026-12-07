@@ -1,0 +1,195 @@
+<section aria-labelledby="titulo-transferir" class="tarjeta">
+  <h2 id="titulo-transferir">Transferir</h2>
+
+  <div class="campo campo-cliente">
+    <label for="cliente">Cliente (simulado, sin autenticación)</label>
+    <select id="cliente" [value]="sesion.clienteId()" (change)="cambiarCliente($any($event.target).value)">
+      @for (c of clientes; track c) {
+        <option [value]="c">{{ c }}</option>
+      }
+    </select>
+  </div>
+
+  @if (inactividad.aviso()) {
+    <div class="aviso" role="alert">
+      <p>Por inactividad borraremos los datos del formulario en 20 segundos.</p>
+      <button type="button" (click)="inactividad.reiniciar()">Seguir aquí</button>
+    </div>
+  }
+
+  <p class="sr-only" role="status" aria-live="polite">{{ anuncio() }}</p>
+
+  @if (resultado(); as r) {
+    <div
+      #resultadoRef
+      tabindex="-1"
+      class="resultado"
+      [class.ok]="r.tipo === 'exito'"
+      [class.mal]="r.tipo !== 'exito'"
+      [attr.role]="r.tipo === 'exito' ? 'status' : 'alert'"
+    >
+      @switch (r.tipo) {
+        @case ('exito') {
+          <p><strong>Transferencia exitosa.</strong></p>
+          <p>
+            Enviaste {{ pesos(r.datos.monto) }} (GMF {{ pesos(r.datos.gmf) }}). Nuevo saldo:
+            {{ pesos(r.datos.saldoOrigen) }}.
+          </p>
+        }
+        @case ('rechazo') {
+          <p><strong>Transferencia rechazada.</strong> {{ r.mensaje }}</p>
+        }
+        @case ('incierto') {
+          <p><strong>No pudimos confirmar el resultado.</strong></p>
+          <p>
+            La transferencia pudo haberse realizado. Revisa el listado antes de volver a intentar. Si reintentas con
+            los mismos datos no se cobrará dos veces.
+          </p>
+          <button type="button" (click)="confirmar()">Reintentar</button>
+        }
+        @case ('error') {
+          <p><strong>No se realizó la transferencia.</strong> {{ r.mensaje }}</p>
+        }
+      }
+    </div>
+  }
+
+  <form [formGroup]="form" (ngSubmit)="revisar()" novalidate autocomplete="off">
+    <fieldset [disabled]="paso() !== 'editando'">
+      <legend class="sr-only">Datos de la transferencia</legend>
+
+      <div class="campo">
+        <label for="origen">Cuenta de origen</label>
+        <select id="origen" formControlName="origen" aria-describedby="origen-ayuda"
+                [attr.aria-invalid]="invalido('origen')">
+          @for (c of cuentas(); track c.numero) {
+            <option [value]="c.numero">
+              {{ c.tipo === 'AHORROS' ? 'Ahorros' : 'Corriente' }} {{ enmascarar(c.numero) }} ·
+              {{ pesos(c.saldo) }}{{ c.estado !== 'ACTIVA' ? ' · ' + c.estado : '' }}
+            </option>
+          }
+        </select>
+        <p id="origen-ayuda" class="ayuda">
+          @if (cuentaOrigen(); as c) {
+            Saldo disponible {{ pesos(c.saldo) }}{{ c.exentaGmf ? ' · Exenta de GMF' : '' }}
+          } @else {
+            Selecciona una cuenta.
+          }
+        </p>
+      </div>
+
+      <div class="campo">
+        <label for="destino">Cuenta de destino</label>
+        <input id="destino" formControlName="destino" type="text" inputmode="numeric" maxlength="10"
+               autocomplete="off" spellcheck="false"
+               aria-describedby="destino-ayuda destino-error" [attr.aria-invalid]="invalido('destino')" />
+        <p id="destino-ayuda" class="ayuda">10 dígitos, sin espacios.</p>
+        <p id="destino-error" class="error">
+          @if (invalido('destino')) {
+            @if (form.controls.destino.hasError('required')) { Ingresa la cuenta de destino. }
+            @else if (form.controls.destino.hasError('pattern')) { La cuenta debe tener exactamente 10 dígitos. }
+            @else if (form.hasError('mismaCuenta')) { La cuenta de destino debe ser distinta a la de origen. }
+          }
+        </p>
+      </div>
+
+      <div class="campo">
+        <label for="monto">Monto (pesos)</label>
+        <input id="monto" formControlName="monto" type="text" inputmode="numeric" autocomplete="off"
+               aria-describedby="monto-ayuda monto-error" [attr.aria-invalid]="invalido('monto')" />
+        <p id="monto-ayuda" class="ayuda">
+          Entre {{ pesos(reglas.montoMinimo) }} y {{ pesos(reglas.montoMaximo) }}, sin decimales.
+        </p>
+        <p id="monto-error" class="error">
+          @if (invalido('monto')) {
+            @if (form.controls.monto.hasError('required')) { Ingresa el monto. }
+            @else if (form.controls.monto.hasError('entero')) { Usa solo números enteros, sin puntos ni decimales. }
+            @else if (form.controls.monto.hasError('min')) { El monto mínimo es {{ pesos(reglas.montoMinimo) }}. }
+            @else if (form.controls.monto.hasError('max')) { El monto máximo es {{ pesos(reglas.montoMaximo) }}. }
+          }
+        </p>
+      </div>
+
+      <div class="campo">
+        <label for="descripcion">Descripción (opcional)</label>
+        <input id="descripcion" formControlName="descripcion" type="text" [attr.maxlength]="reglas.descripcionMaximo"
+               aria-describedby="descripcion-ayuda descripcion-error" [attr.aria-invalid]="invalido('descripcion')" />
+        <p id="descripcion-ayuda" class="ayuda">
+          {{ form.controls.descripcion.value.length }} de {{ reglas.descripcionMaximo }} caracteres.
+        </p>
+        <p id="descripcion-error" class="error">
+          @if (invalido('descripcion')) { La descripción admite hasta 60 caracteres visibles. }
+        </p>
+      </div>
+
+      <dl class="gmf" aria-live="polite">
+        <div><dt>GMF (4x1000)</dt><dd>{{ pesos(gmf()) }}</dd></div>
+        <div><dt>Total a debitar</dt><dd>{{ pesos(total()) }}</dd></div>
+      </dl>
+
+      @if (paso() === 'editando') {
+        <button type="submit" class="primario">Continuar</button>
+      }
+    </fieldset>
+  </form>
+
+  @if (paso() !== 'editando') {
+    <div class="confirmacion" #confirmarRef tabindex="-1" role="group" aria-labelledby="titulo-confirmar">
+      <h3 id="titulo-confirmar">Confirma la transferencia</h3>
+      <dl>
+        <div><dt>Destino</dt><dd>{{ enmascarar(form.controls.destino.value) }}</dd></div>
+        <div><dt>Monto</dt><dd>{{ pesos(+form.controls.monto.value) }}</dd></div>
+        <div><dt>GMF</dt><dd>{{ pesos(gmf()) }}</dd></div>
+        <div><dt>Total</dt><dd>{{ pesos(total()) }}</dd></div>
+      </dl>
+      <div class="acciones">
+        <button type="button" (click)="volver()" [disabled]="paso() === 'enviando'">Corregir</button>
+        <button type="button" class="primario" (click)="confirmar()" [disabled]="paso() === 'enviando'"
+                [attr.aria-busy]="paso() === 'enviando'">
+          {{ paso() === 'enviando' ? 'Enviando…' : 'Confirmar transferencia' }}
+        </button>
+      </div>
+    </div>
+  }
+</section>
+
+<section aria-labelledby="titulo-recientes" class="tarjeta">
+  <h2 id="titulo-recientes">Transferencias recientes</h2>
+  @if (errorListado(); as err) {
+    <div class="resultado aviso-listado" role="alert">
+      <p>{{ err }}</p>
+      <button type="button" (click)="cargarListado()">Reintentar listado</button>
+    </div>
+  }
+  @if (movimientos().length === 0 && !errorListado()) {
+    <p>{{ cargandoListado() ? 'Cargando…' : 'Aún no hay transferencias para esta cuenta.' }}</p>
+  } @else if (movimientos().length > 0) {
+    <div class="tabla-scroll" tabindex="0" role="region" aria-labelledby="titulo-recientes">
+      <table>
+        <caption class="sr-only">Últimas transferencias de la cuenta seleccionada</caption>
+        <thead>
+          <tr>
+            <th scope="col">Fecha</th>
+            <th scope="col">Tipo</th>
+            <th scope="col">Cuenta</th>
+            <th scope="col" class="num">Monto</th>
+            <th scope="col" class="num">GMF</th>
+            <th scope="col">Estado</th>
+          </tr>
+        </thead>
+        <tbody>
+          @for (m of movimientos(); track m.id) {
+            <tr>
+              <td>{{ m.fecha | date: 'dd/MM/yyyy HH:mm' }}</td>
+              <td>{{ m.sentido === 'ENVIADA' ? 'Enviada' : 'Recibida' }}</td>
+              <td>{{ m.contraparte }}</td>
+              <td class="num">{{ pesos(m.monto) }}</td>
+              <td class="num">{{ pesos(m.gmf) }}</td>
+              <td>{{ m.estado === 'EXITOSA' ? 'Exitosa' : 'Rechazada' }}</td>
+            </tr>
+          }
+        </tbody>
+      </table>
+    </div>
+  }
+</section>
