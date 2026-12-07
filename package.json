@@ -1,0 +1,9 @@
+{
+  "name": "transferencias-banco-andino",
+  "private": true,
+  "description": "Comandos únicos del monorepo (backend Spring Boot + frontend Angular)",
+  "scripts": {
+    "test": "node scripts/test.mjs",
+    "perf": "node perf/carga.mjs"
+  }
+}

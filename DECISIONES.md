@@ -1,5 +1,5 @@
 # Registro de decisiones — DS-FS-20261119-277b
-Inicio: 15:52 · Fin de la Parte 1: <hora> · Fin: <hora>
+Inicio: 15:52 · Fin de la Parte 1: 16:56 · Fin: 17:35
 
 ## Supuestos
 | # | Supuesto | Por qué lo asumí | Qué cambiaría si es falso |
@@ -154,9 +154,144 @@ Inicio: 15:52 · Fin de la Parte 1: <hora> · Fin: <hora>
   - Sin refresh token: cuando el token expira a los 15 minutos, hay que volver a autenticarse.
 - **Dónde se ve:** `SeguridadConfig.java` (cadena de filtros, validación del JWT, filtro `ClienteCoincideConToken`, CORS), `TokenDesarrolloController.java`, `application.yml` (`app.jwt.*`), `frontend/src/app/core/session/sesion-cliente.ts`, `core/interceptors/cliente-id.interceptor.ts`. Pruebas: `sinTokenResponde401AunqueTraigaLaCabecera`, `tokenDeOtroClienteQueLaCabeceraResponde403`, `tokenValidoSinCabeceraResponde401`, `emisorDeDesarrolloEntregaUnTokenQueLaApiAcepta`; en la web, `transferir.spec.ts` verifica que se envían `Authorization` y `X-Cliente-Id`.
 
+### D-12 Concurrencia: bloqueo pesimista de las dos cuentas en orden fijo
+- **Tema:** concurrencia
+- **Contexto:** una misma cuenta recibe solicitudes simultáneas desde la app y el portal. Dos débitos concurrentes no pueden dejar el saldo negativo ni pasarse del límite diario.
+- **Alternativas consideradas:**
+  - **Bloqueo optimista con `@Version`:** no bloquea, pero bajo contención (la recaudadora) produce muchos conflictos que hay que reintentar.
+  - **`UPDATE … SET saldo = saldo - ? WHERE saldo >= ?` atómico:** es rápido, pero no cubre el límite diario, que depende de la suma de otras filas.
+  - **Bloqueo pesimista `SELECT … FOR UPDATE`:** serializa las operaciones sobre la misma cuenta.
+- **Decisión:** bloqueo pesimista de origen y destino **ordenados por número de cuenta**, dentro de una sola transacción, con `LOCK_TIMEOUT` acotado.
+- **Por qué:** es correcto por construcción para el saldo y el límite diario. El orden fijo evita deadlocks (A→B y B→A al mismo tiempo).
+- **Consecuencias y trade-offs:** serializa las transferencias que tocan la recaudadora (RIESGOS R-01). Medido: p95 del POST de 190 ms con 20 concurrentes hacia ella.
+- **Dónde se ve:** `CuentaJpaRepository` (`@Lock(PESSIMISTIC_WRITE)`), `CuentaPersistenciaAdapter`, `TransaccionalRealizarTransferencia`, `ConcurrenciaTest`.
+
+### D-13 Idempotencia con `Idempotency-Key`, verificada después de bloquear
+- **Tema:** seguridad
+- **Contexto:** el incidente del 3 de noviembre fue un reintento que duplicó el débito.
+- **Alternativas consideradas:**
+  - **Detectar duplicados por (origen, destino, monto) en una ventana de tiempo:** bloquearía transferencias legítimas e iguales, como pagar dos facturas del mismo valor.
+  - **Clave en caché:** se pierde al reiniciar y no comparte transacción con el débito.
+  - **Clave en la propia fila con `UNIQUE (cliente_id, idempotency_key)`.**
+- **Decisión:** cabecera opcional `Idempotency-Key`, generada por la web una vez por operación y reutilizada en los reintentos. Se revisa **después** de bloquear las cuentas: una repetición devuelve la respuesta original (201 o 422) con `saldo_origen_despues`, sin volver a debitar. Si dos repeticiones llegan a la vez y la restricción `UNIQUE` las detiene, la segunda recibe 409.
+- **Por qué:** es duradero, atómico con el débito y no confunde operaciones legítimas.
+- **Consecuencias y trade-offs:** la clave no expira (RIESGOS R-08). Si un cliente no envía la clave, no tiene protección: la web siempre la envía.
+- **Dónde se ve:** `RealizarTransferenciaService`, `V1` (restricción `UNIQUE`), `transferir.ts` (`pendiente`), pruebas de idempotencia en serie y en paralelo.
+
+### D-14 Rechazos como resultado (commit), no como excepción (rollback)
+- **Tema:** diseño
+- **Contexto:** todo intento con formato válido debe quedar registrado con su motivo, también los rechazados.
+- **Alternativas consideradas:**
+  - **Lanzar una excepción de negocio:** la transacción se revierte y el intento se pierde.
+  - **Registrar el intento en una transacción aparte:** son dos escrituras y pueden quedar inconsistentes.
+- **Decisión:** el servicio devuelve una `Transferencia` con estado RECHAZADA y su motivo, que se guarda en la misma transacción; el controlador responde 422. Solo un error de formato (400) no se registra.
+- **Por qué:** cumple la retención de cinco años sin transacciones anidadas.
+- **Consecuencias y trade-offs:** la tabla crece también con los rechazos (RIESGOS R-04).
+- **Dónde se ve:** `RealizarTransferenciaService`, `TransferenciaController`, `todoRechazoQuedaRegistradoConSuMotivo`.
+
+### D-15 Listado: paginación keyset con `UNION ALL` y cursor opaco
+- **Tema:** rendimiento
+- **Contexto:** el GET sin paginar fue el factor que permitió el incidente (más de 10 s para la recaudadora).
+- **Alternativas consideradas:**
+  - **`OFFSET`/`LIMIT`:** se vuelve más lento con cada página y repite o salta elementos si llegan transferencias nuevas mientras se pagina.
+  - **Un solo `WHERE origen = ? OR destino = ?`:** el `OR` impide usar bien los índices.
+- **Decisión:**
+  - Se unen con `UNION ALL` dos consultas indexadas, enviadas y recibidas, cada una con su condición de cursor `(fecha, id) < (?, ?)` y su `LIMIT`.
+  - El orden es `fecha DESC, id DESC`, con `limite` entre 1 y 50 (20 por defecto).
+  - El cursor es un Base64 opaco.
+- **Por qué:** el costo de cada página es constante sin importar el volumen, y no se repiten elementos.
+- **Consecuencias y trade-offs:**
+  - No se puede saltar a la página N.
+  - El cursor es opaco pero no está firmado: un cursor manipulado solo cambia el punto de inicio y la propiedad de la cuenta se verifica siempre.
+- **Dónde se ve:** `TransferenciaPersistenciaAdapter`, `CursorCodec`, `paginaPorCursorSinRepetirElementos`.
+
+### D-16 Códigos de error: 400 / 401 / 403 / 409 / 422
+- **Tema:** API
+- **Contexto:** el contrato define 400, 403 y 422; faltaban los casos de autenticación y de concurrencia.
+- **Decisión:**
+  - **400:** formato inválido; no se registra el intento.
+  - **401:** falta el token o la cabecera, o no son válidos.
+  - **403:** el origen es ajeno **o no existe**; no se revela cuál de los dos, para no permitir descubrir cuentas. El intento se registra como `ORIGEN_NO_AUTORIZADO` y no aparece en el listado del dueño.
+  - **409:** dos solicitudes con la misma clave de idempotencia al mismo tiempo.
+  - **422:** rechazo de negocio.
+  - **500:** sin detalles internos.
+  - Todos con cuerpo `{codigo, mensaje}`.
+- **Por qué:** cada código le dice al cliente qué hacer. Un 422 no se reintenta. Un 409 o un 5xx se reintentan con la misma clave. Un 401 pide volver a autenticarse.
+- **Dónde se ve:** `ManejadorErrores`, `SeguridadConfig`, `transferir.ts` (`manejarError`).
+
 ## Qué probé y qué no
 
+### Qué probé
+Todo corre con el **comando único `npm test`** desde la raíz (66 pruebas en verde).
+
+**Backend: 56 pruebas (JUnit 5 + MockMvc sobre H2 en archivo de prueba)**
+- **Reglas de dominio** (`ReglasDominioTest`, 10): GMF 4×1000 redondeado hacia arriba (200.000 → 800; 1.000.001 → 4.001; 12.500.000 → 50.000), cuenta exenta, qué puede hacer cada estado de cuenta, débito y enmascarado.
+- **Esquema y semilla** (`EsquemaYSemillaTest`, 4): las 6 cuentas de 4.1 y las restricciones `CHECK` y `UNIQUE`.
+- **API con las cuentas semilla y sus casos límite** (`TransferenciaApiTest`, 39):
+  - Éxito: débito de monto más GMF y crédito solo del monto.
+  - Saldo exacto de Andrés, que queda en 0, y el caso que falla por 1 peso de GMF.
+  - Laura, exenta, transfiere todo su saldo.
+  - Límite diario: el tope exacto pasa y la suma de varias transferencias se rechaza.
+  - Cuenta embargada: recibe pero no debita. Cuenta inactiva: ni debita ni recibe.
+  - Misma cuenta y destino inexistente.
+  - Todo rechazo queda registrado.
+  - 403 por origen ajeno o inexistente.
+  - 9 casos de formato inválido: responden 400 y no se registran.
+  - Bordes 1.000 y 5.000.000, y 60 caracteres con tildes.
+  - Idempotencia.
+  - Listado paginado sin repetir elementos, con contraparte enmascarada, sin mostrar al dueño los intentos no autorizados de terceros, y con su propio 403.
+  - **Seguridad JWT:** sin token → 401; token de otro cliente que la cabecera → 403; token sin cabecera → 401; token emitido → aceptado; token alterado → 401.
+- **Concurrencia** (`ConcurrenciaTest`, 2): 10 solicitudes simultáneas de 200.000 sobre 1.004.000 → exactamente 5 exitosas y saldo 0, nunca negativo. Misma clave de idempotencia en paralelo → un solo débito.
+- **Arranque** de la aplicación con el perfil de prueba (1).
+
+**Frontend: 10 pruebas (Vitest + jsdom + HttpTestingController)**
+- GMF del lado del cliente con los mismos casos que el servidor; vista previa del GMF y del total.
+- **Éxito:** se envían `Authorization`, `X-Cliente-Id` e `Idempotency-Key`; el cuerpo es correcto, se muestra el resultado, se limpia el formulario y se recarga el listado.
+- **Rechazo 422:** el motivo se muestra en lenguaje claro.
+- **Error de red:** el resultado se informa como incierto y el reintento usa **la misma clave**.
+- **Regresión del incidente:** POST 201 y luego GET 504 → se informa éxito y el aviso del listado sale aparte.
+- **Validaciones** iguales a las del servidor: 9 dígitos, misma cuenta, 999, 5.000.001, y `aria-invalid`.
+- **SEG-14:** aviso a los 100 s y borrado de los datos a los 120 s, con temporizadores simulados.
+- **Accesibilidad automática con axe-core** (WCAG 2.0, 2.1 y 2.2 A/AA): sin violaciones.
+
+**Rendimiento** (`npm run perf`, 400 solicitudes con 20 concurrentes, en mi equipo, H2 en archivo, 07/12/2026)
+- `GET /cuentas/0012000017/transferencias`: p50 11,1 ms · **p95 38,5 ms** (umbral 300) · máx. 145 ms.
+- `POST /transferencias` (todas hacia la recaudadora, peor caso de bloqueo): p50 26,0 ms · **p95 190,0 ms** (umbral 500) · máx. 473 ms · sin errores 5xx.
+
+**Manual:** flujo completo en el navegador con `ng serve` y el backend arrancado.
+
+### Qué no probé y por qué
+- **Volumen real:** la tabla tenía cientos de filas, no los 1,8 millones de la recaudadora. El diseño lo soporta (índice `(cuenta_destino, fecha, id)` y paginación keyset), pero no lo medí.
+- **Contraste de color automático:** jsdom no calcula estilos, así que desactivé esa regla de axe. Escogí la paleta del SCSS para cumplir AA, pero no la medí con una herramienta.
+- **Navegadores reales** (Chrome, Edge y Firefox), **móvil** y **lector de pantalla** (NVDA o VoiceOver): no hubo tiempo para pruebas manuales ni end-to-end con Playwright.
+- **Motor de producción:** no corrí la suite contra MariaDB o PostgreSQL, solo contra H2 en modo compatibilidad.
+- **Límite diario en el cambio de día de Bogotá** (23:59 → 00:00) con un `Clock` fijo: el código lo soporta (`Clock` inyectado), pero falta la prueba (RIESGOS R-05).
+- **Expiración del JWT** y **IdP real:** solo probé con el emisor de desarrollo.
+- **Carga sostenida:** solo medí ráfagas de 400 solicitudes, no minutos de carga ni con varias instancias.
+
 ## Lo que dejé fuera y por qué
+- **BFF (Backend for Frontend):** la SPA guarda el JWT en memoria y llama directo a la API. Lo más seguro para un banco es un BFF que haga el flujo OAuth con el IdP y entregue al navegador solo una cookie `HttpOnly; Secure; SameSite`. Lo dejé fuera porque agrega otro servicio y obliga a proteger contra CSRF; lo mitigo con el token solo en memoria, vigencia de 15 minutos y CORS restringido.
+- **IdP real:** uso un emisor de tokens de desarrollo (D-11).
+- **Comprobante:** solo está la guía (GUIA-EXTENSION.md).
 
 ## Si tuviera más tiempo
+- Sembrar 1,8 millones de transferencias para 0012000017 y repetir `npm run perf`, comparando el plan de ejecución.
+- Correr la suite contra MariaDB con Testcontainers.
+- BFF con un IdP real (OIDC + PKCE) y refresh token.
+- **Capa intermedia (API Gateway + microservicios) para varios canales.** Si se decide una **segunda aplicación cliente (app móvil)** y una **interfaz administrativa para soporte y control de solicitudes**, montaría delante del núcleo:
+  - un **API Gateway**, para centralizar la autenticación JWT, el rate limiting, el registro de auditoría y la correlación de `requestId`;
+  - un **BFF por canal** (web, móvil, administración), que adapte respuestas y tokens a cada cliente sin duplicar reglas;
+  - **microservicios por capacidad**: transferencias (el núcleo hexagonal actual), consulta y comprobantes, y **soporte y back-office**. Este último permitiría buscar intentos por cliente y cuenta, ver el motivo de rechazo, revertir duplicados como los del incidente y bloquear cuentas, con un rol `SOPORTE` en el token y cada acción auditada con el usuario que la hizo, siguiendo D-11.
+
+- **Servicio de autenticación independiente (servidor de autorización).** Hoy el mismo backend emite los tokens (`POST /auth/token`) y los valida. Así un solo servicio **autentica y autoriza**, y conoce el secreto con el que se firman los tokens. Lo separaría en un servicio dedicado: un IdP como Keycloak o Entra ID, o Spring Authorization Server.
+  - **Responsabilidades de ese servicio:** iniciar sesión (con MFA para operaciones monetarias), emitir tokens de acceso de vida corta y tokens de refresco con rotación, revocar tokens y cerrar sesión, y publicar sus claves públicas (JWKS) para la firma RS256.
+  - **Los demás servicios** (transferencias, soporte, BFF) solo serían servidores de recursos: **validan** la firma con la clave pública y **autorizan** según `sub`, `scope` y roles. **Nunca emiten tokens ni conocen secretos de firma.** Si uno se ve comprometido, no puede fabricar tokens.
+  - **Ventajas:**
+    - una sola identidad para web, app móvil y administración;
+    - sesiones y revocación centralizadas;
+    - auditoría de accesos en un solo lugar;
+    - el servicio de transferencias se concentra en el negocio.
+  - **Cómo se migra desde el corte actual:** se apaga `app.jwt.emisor-dev`, se borra `TokenDesarrolloController` y en `SeguridadConfig` el decodificador HS256 se cambia por `spring.security.oauth2.resourceserver.jwt.issuer-uri`. Los controladores y la regla de que el `sub` coincida con `X-Cliente-Id` (D-11) no cambian.
+
+  La arquitectura hexagonal actual lo facilita: los casos de uso ya son independientes de HTTP y solo habría que agregar adaptadores de entrada nuevos.
 - Prueba de arquitectura con ArchUnit que falle si `dominio` o `aplicacion` importan `org.springframework` o `jakarta.persistence` (D-10).
