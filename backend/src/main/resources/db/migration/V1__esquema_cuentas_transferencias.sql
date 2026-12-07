@@ -1,6 +1,6 @@
 -- Cuentas del banco. Los montos son enteros en pesos colombianos (sin decimales).
 CREATE TABLE cuenta (
-    numero      CHAR(10)     NOT NULL,
+    numero      VARCHAR(10)  NOT NULL,
     cliente_id  VARCHAR(10)  NOT NULL,
     titular     VARCHAR(120) NOT NULL,
     tipo        VARCHAR(20)  NOT NULL,
@@ -20,17 +20,18 @@ CREATE INDEX ix_cuenta_cliente ON cuenta (cliente_id);
 -- cuenta_origen / cuenta_destino no tienen FK a propósito: también se registran
 -- intentos con cuentas inexistentes (CUENTA_INEXISTENTE) o ajenas.
 CREATE TABLE transferencia (
-    id               VARCHAR(36)  NOT NULL,
-    cliente_id       VARCHAR(10)  NOT NULL,
-    cuenta_origen    CHAR(10)     NOT NULL,
-    cuenta_destino   CHAR(10)     NOT NULL,
-    monto            BIGINT       NOT NULL,
-    gmf              BIGINT       NOT NULL DEFAULT 0,
-    descripcion      VARCHAR(60),
-    estado           VARCHAR(10)  NOT NULL,
-    motivo           VARCHAR(30),
-    fecha            TIMESTAMP(3) NOT NULL,   -- instante en UTC
-    idempotency_key  VARCHAR(64),
+    id                    VARCHAR(36)  NOT NULL,
+    cliente_id            VARCHAR(10)  NOT NULL,
+    cuenta_origen         VARCHAR(10)  NOT NULL,
+    cuenta_destino        VARCHAR(10)  NOT NULL,
+    monto                 BIGINT       NOT NULL,
+    gmf                   BIGINT       NOT NULL DEFAULT 0,
+    descripcion           VARCHAR(60),
+    estado                VARCHAR(10)  NOT NULL,
+    motivo                VARCHAR(30),
+    fecha                 TIMESTAMP(3) NOT NULL,   -- instante en UTC
+    idempotency_key       VARCHAR(64),
+    saldo_origen_despues  BIGINT,                  -- saldo resultante: permite repetir la respuesta original ante un reintento
     CONSTRAINT pk_transferencia PRIMARY KEY (id),
     CONSTRAINT ck_transferencia_estado CHECK (estado IN ('EXITOSA', 'RECHAZADA')),
     CONSTRAINT ck_transferencia_monto  CHECK (monto > 0 AND gmf >= 0),

@@ -3,7 +3,8 @@ spring:
     name: transferencias
   datasource:
     # H2 en archivo (persistencia en disco, no en memoria). MODE=MariaDB para acercar el SQL al motor de producción.
-    url: jdbc:h2:file:./data/transferencias;MODE=MariaDB;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1
+    # LOCK_TIMEOUT: cuánto espera una transacción por el bloqueo de una cuenta (concurrencia app/portal).
+    url: jdbc:h2:file:./data/transferencias;MODE=MariaDB;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1;LOCK_TIMEOUT=5000
     username: sa
     password: ""
   jpa:
@@ -12,6 +13,10 @@ spring:
       ddl-auto: validate   # el esquema lo gobierna Flyway, no Hibernate
   flyway:
     enabled: true
+  jackson:
+    deserialization:
+      # El monto es entero: 1000.5 debe responder 400, no truncarse a 1000.
+      accept-float-as-int: false
 
 server:
   port: 8080

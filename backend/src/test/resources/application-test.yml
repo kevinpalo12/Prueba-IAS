@@ -1,6 +1,6 @@
 spring:
   datasource:
     # Base de pruebas aislada en target/: no toca ./data y se descarta con mvn clean.
-    url: jdbc:h2:file:./target/test-db/transferencias;MODE=MariaDB;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1
+    url: jdbc:h2:file:./target/test-db/transferencias;MODE=MariaDB;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1;LOCK_TIMEOUT=10000
   flyway:
     clean-disabled: false
