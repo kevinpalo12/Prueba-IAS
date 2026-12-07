@@ -34,6 +34,9 @@ describe('Transferir', () => {
     http = TestBed.inject(HttpTestingController);
     el = fixture.nativeElement;
     fixture.detectChanges();
+    const login = http.expectOne('/api/auth/token');
+    expect(login.request.body).toEqual({ clienteId: 'C-233' });
+    login.flush({ accessToken: 'jwt-prueba', tokenType: 'Bearer', expiresIn: 900 });
     http.expectOne('/api/cuentas').flush(CUENTAS);
     http.expectOne(LISTADO_URL).flush({ items: [], siguienteCursor: null });
     await estable();
@@ -88,6 +91,7 @@ describe('Transferir', () => {
       await llenarYConfirmar();
       const post = http.expectOne('/api/transferencias');
       expect(post.request.headers.get('X-Cliente-Id')).toBe('C-233');
+      expect(post.request.headers.get('Authorization')).toBe('Bearer jwt-prueba');
       expect(post.request.headers.get('Idempotency-Key')).toBeTruthy();
       expect(post.request.body).toEqual({ cuentaOrigen: '0012000033', cuentaDestino: '0012004410', monto: 200_000 });
       post.flush({ id: 't1', estado: 'EXITOSA', monto: 200_000, gmf: 800, saldoOrigen: 803_200, fecha: '2026-12-07T20:00:00Z' },

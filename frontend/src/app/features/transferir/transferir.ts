@@ -97,15 +97,21 @@ export class Transferir implements OnInit {
   private readonly confirmarRef = viewChild<ElementRef<HTMLElement>>('confirmarRef');
 
   ngOnInit(): void {
-    this.cargarCuentas();
+    this.iniciarSesion(this.sesion.clienteId());
     this.form.controls.origen.valueChanges.subscribe((n) => n && this.cargarListado(n));
     this.inactividad.iniciar(() => this.expirar());
   }
 
   protected cambiarCliente(id: string): void {
-    this.sesion.clienteId.set(id);
     this.limpiar();
-    this.cargarCuentas();
+    this.iniciarSesion(id);
+  }
+
+  private iniciarSesion(id: string): void {
+    this.sesion.autenticar(id).subscribe({
+      next: () => this.cargarCuentas(),
+      error: () => this.errorListado.set('No pudimos iniciar tu sesión. Recarga la página.'),
+    });
   }
 
   private cargarCuentas(): void {

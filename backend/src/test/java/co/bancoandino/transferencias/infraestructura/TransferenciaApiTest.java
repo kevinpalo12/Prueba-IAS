@@ -1,6 +1,7 @@
 package co.bancoandino.transferencias.infraestructura;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.jwt;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -19,6 +20,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
+import org.springframework.test.web.servlet.request.RequestPostProcessor;
 import org.springframework.transaction.annotation.Transactional;
 
 import com.jayway.jsonpath.JsonPath;
@@ -55,9 +57,17 @@ class TransferenciaApiTest {
 
     ResultActions transferir(String cliente, String clave, String cuerpo) throws Exception {
         var req = post("/transferencias").contentType(MediaType.APPLICATION_JSON).content(cuerpo);
-        if (cliente != null) req.header("X-Cliente-Id", cliente);
+        if (cliente != null) req.with(cliente(cliente));
         if (clave != null) req.header("Idempotency-Key", clave);
         return mvc.perform(req);
+    }
+
+    /** JWT con sub=cliente + cabecera X-Cliente-Id del contrato (deben coincidir). */
+    static RequestPostProcessor cliente(String id) {
+        return req -> {
+            req.addHeader("X-Cliente-Id", id);
+            return jwt().jwt(j -> j.subject(id)).postProcessRequest(req);
+        };
     }
 
     long saldo(String cuenta) {
@@ -192,6 +202,39 @@ class TransferenciaApiTest {
         }
 
         @Test
+        void sinTokenResponde401AunqueTraigaLaCabecera() throws Exception {
+            mvc.perform(get("/cuentas").header("X-Cliente-Id", "C-118"))
+                    .andExpect(status().isUnauthorized())
+                    .andExpect(jsonPath("$.codigo").value("NO_AUTENTICADO"));
+        }
+
+        @Test
+        void tokenDeOtroClienteQueLaCabeceraResponde403() throws Exception {
+            mvc.perform(get("/cuentas").header("X-Cliente-Id", "C-118").with(jwt().jwt(j -> j.subject("C-233"))))
+                    .andExpect(status().isForbidden())
+                    .andExpect(jsonPath("$.codigo").value("NO_AUTORIZADO"));
+        }
+
+        @Test
+        void tokenValidoSinCabeceraResponde401() throws Exception {
+            mvc.perform(get("/cuentas").with(jwt().jwt(j -> j.subject("C-118"))))
+                    .andExpect(status().isUnauthorized());
+        }
+
+        @Test
+        void emisorDeDesarrolloEntregaUnTokenQueLaApiAcepta() throws Exception {
+            String cuerpo = mvc.perform(post("/auth/token").contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"clienteId\":\"C-118\"}"))
+                    .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+            String token = JsonPath.read(cuerpo, "$.accessToken");
+            mvc.perform(get("/cuentas").header("Authorization", "Bearer " + token).header("X-Cliente-Id", "C-118"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$[0].numero").value("0012000033"));
+            mvc.perform(get("/cuentas").header("Authorization", "Bearer " + token + "x").header("X-Cliente-Id", "C-118"))
+                    .andExpect(status().isUnauthorized());
+        }
+
+        @Test
         void sinClienteResponde401() throws Exception {
             transferir(null, ANDRES, TUBOS, 1_000)
                     .andExpect(status().isUnauthorized())
@@ -270,14 +313,14 @@ class TransferenciaApiTest {
         void muestraEnviadasYRecibidasConContraparteEnmascarada() throws Exception {
             transferir("C-118", ANDRES, TUBOS, 200_000).andExpect(status().isCreated());
 
-            mvc.perform(get("/cuentas/{n}/transferencias", ANDRES).header("X-Cliente-Id", "C-118"))
+            mvc.perform(get("/cuentas/{n}/transferencias", ANDRES).with(cliente("C-118")))
                     .andExpect(status().isOk())
                     .andExpect(jsonPath("$.items[0].sentido").value("ENVIADA"))
                     .andExpect(jsonPath("$.items[0].contraparte").value("XXXXXX4410"))
                     .andExpect(jsonPath("$.items[0].gmf").value(800))
                     .andExpect(jsonPath("$.siguienteCursor").doesNotExist());
 
-            mvc.perform(get("/cuentas/{n}/transferencias", TUBOS).header("X-Cliente-Id", "C-301"))
+            mvc.perform(get("/cuentas/{n}/transferencias", TUBOS).with(cliente("C-301")))
                     .andExpect(jsonPath("$.items[0].sentido").value("RECIBIDA"))
                     .andExpect(jsonPath("$.items[0].contraparte").value("XXXXXX0033"))
                     .andExpect(jsonPath("$.items[0].gmf").value(0));
@@ -289,21 +332,21 @@ class TransferenciaApiTest {
                 transferir("C-118", ANDRES, TUBOS, 1_000 + i).andExpect(status().isCreated());
             }
             String p1 = mvc.perform(get("/cuentas/{n}/transferencias", ANDRES)
-                            .header("X-Cliente-Id", "C-118").param("limite", "2"))
+                            .with(cliente("C-118")).param("limite", "2"))
                     .andExpect(jsonPath("$.items.length()").value(2))
                     .andReturn().getResponse().getContentAsString();
             String cursor = JsonPath.read(p1, "$.siguienteCursor");
             assertThat(cursor).isNotBlank();
 
             mvc.perform(get("/cuentas/{n}/transferencias", ANDRES)
-                            .header("X-Cliente-Id", "C-118").param("limite", "2").param("cursor", cursor))
+                            .with(cliente("C-118")).param("limite", "2").param("cursor", cursor))
                     .andExpect(jsonPath("$.items.length()").value(1))
                     .andExpect(jsonPath("$.siguienteCursor").doesNotExist());
         }
 
         @Test
         void cuentaAjenaResponde403() throws Exception {
-            mvc.perform(get("/cuentas/{n}/transferencias", TUBOS).header("X-Cliente-Id", "C-118"))
+            mvc.perform(get("/cuentas/{n}/transferencias", TUBOS).with(cliente("C-118")))
                     .andExpect(status().isForbidden())
                     .andExpect(jsonPath("$.codigo").value("NO_AUTORIZADO"));
         }
@@ -311,20 +354,20 @@ class TransferenciaApiTest {
         @Test
         void noMuestraAlDuenoIntentosNoAutorizadosDeTerceros() throws Exception {
             transferir("C-118", LAURA, TUBOS, 1_000).andExpect(status().isForbidden());
-            mvc.perform(get("/cuentas/{n}/transferencias", LAURA).header("X-Cliente-Id", "C-104"))
+            mvc.perform(get("/cuentas/{n}/transferencias", LAURA).with(cliente("C-104")))
                     .andExpect(jsonPath("$.items.length()").value(0));
         }
 
         @Test
         void limiteFueraDeRangoResponde400() throws Exception {
             mvc.perform(get("/cuentas/{n}/transferencias", ANDRES)
-                            .header("X-Cliente-Id", "C-118").param("limite", "51"))
+                            .with(cliente("C-118")).param("limite", "51"))
                     .andExpect(status().isBadRequest());
         }
 
         @Test
         void cuentasDelClienteParaElSelector() throws Exception {
-            mvc.perform(get("/cuentas").header("X-Cliente-Id", "C-104"))
+            mvc.perform(get("/cuentas").with(cliente("C-104")))
                     .andExpect(status().isOk())
                     .andExpect(jsonPath("$.length()").value(2))
                     .andExpect(jsonPath("$[0].numero").value(LAURA))

@@ -113,8 +113,50 @@ Inicio: 15:52 · Fin de la Parte 1: <hora> · Fin: <hora>
 - **Consecuencias y trade-offs:** `clean` está habilitado solo en el perfil `test`, nunca en la configuración principal.
 - **Dónde se ve:** `BaseDatosLimpiaConfig.java`, `application-test.yml`.
 
+### D-10 Arquitectura hexagonal (puertos y adaptadores) en el backend
+- **Tema:** arquitectura
+- **Contexto:** la versión actual se reescribe porque "es difícil de mantener" (sección 2). El corte debe quedar listo para que un desarrollador junior lo extienda (Parte 3). Las reglas de negocio (GMF, límite diario, estados de cuenta, idempotencia) son el núcleo, deben probarse con casos límite y no pueden depender del framework. Además, la base es H2 de forma provisional (D-02) y se espera migrar a un motor de producción.
+- **Alternativas consideradas:**
+  - *Capas clásicas (controller → service → repository con JPA):* es lo más conocido en Spring y lo que menos código pide. En contra: el servicio depende de entidades JPA y de `@Transactional`, las reglas quedan mezcladas con la persistencia, y probarlas exige levantar Spring y la base. Es el patrón que suele terminar como la versión "difícil de mantener".
+  - *Clean Architecture completa (entidades, interactores, presenters, view models, gateways):* aísla igual o más, pero agrega un mapeo y un presenter por caso de uso. Para dos endpoints y dos entidades es ceremonia que no aporta y que hay que defender sin ayuda en la sustentación.
+  - *Vertical slices (un paquete por funcionalidad con todo adentro):* agrupa bien por caso de uso y facilita agregar otro, pero no impone dirección en las dependencias; con un solo corte, la separación por funcionalidad todavía no aporta.
+  - *Microservicios o CQRS con modelos de lectura separados:* descartados. El enunciado pide un solo corte vertical, y separar lectura y escritura duplica modelos sin necesidad: el GET lento se resuelve con índices y cursor (D-08).
+  - *Hexagonal, puertos y adaptadores (elegida).*
+- **Decisión:** tres paquetes con dependencias hacia adentro:
+  - `dominio`: modelo y reglas puras, por ejemplo `Cuenta`, `Transferencia` y `ReglasTransferencia`.
+  - `aplicacion`: casos de uso. Los puertos de entrada son `*UseCase`, los de salida son `*RepositorioPort`, y los servicios Java puros los implementan.
+  - `infraestructura`: adaptadores REST y JPA, más la configuración de Spring.
+
+  Los servicios se ensamblan a mano en `CasosDeUsoConfig`. La transacción la abre el decorador `TransaccionalRealizarTransferencia`, no una anotación en el servicio.
+- **Por qué:** las reglas de dinero son lo que más cambia y lo más caro de equivocar. Con esta separación se prueban sin Spring ni base (`ReglasDominioTest`), y cambiar H2 por MariaDB o PostgreSQL toca solo el adaptador de persistencia. Además, los puertos le dan al junior un camino fijo para extender el corte: puerto de entrada → servicio → método en el puerto de salida → adaptador → controlador (GUIA-EXTENSION.md).
+- **Consecuencias y trade-offs:** gano reglas aisladas y testeables, un motor de base reemplazable y un punto único de transacción y bloqueo. A cambio escribo más archivos y hago mapeos entidad ↔ modelo en los adaptadores (`CuentaPersistenciaAdapter`, `TransferenciaPersistenciaAdapter`), con más indirección para dos endpoints. No uso Clean Architecture completa: los DTO de respuesta se construyen desde el modelo de dominio con fábricas estáticas `de(...)` (`Respuestas.java`), sin presenters. Deuda: la regla "`dominio` y `aplicacion` no importan Spring ni JPA" se cumple hoy por convención. Una prueba con ArchUnit la volvería verificable (ver *Si tuviera más tiempo*).
+- **Dónde se ve:** `backend/src/main/java/co/bancoandino/transferencias/{dominio,aplicacion,infraestructura}/`, `CasosDeUsoConfig.java`, `TransaccionalRealizarTransferencia.java`.
+
+### D-11 Autenticación OAuth2 con JWT junto con `X-Cliente-Id`: cada transacción identificada por usuario
+- **Tema:** seguridad
+- **Contexto:** el contrato del enunciado identifica al cliente con la cabecera `X-Cliente-Id` "simulada; no hay proveedor de identidad". Pero el banco está vigilado por la Superintendencia y **cada transferencia, aprobada o rechazada, se conserva cinco años como registro del intento**. Ese registro solo sirve si responde con certeza *quién* hizo cada operación. Una cabecera que el propio cliente escribe no lo garantiza: cualquiera puede enviar `X-Cliente-Id: C-233` y operar a nombre de otra persona. Con eso se pierden el no repudio, la trazabilidad de las reclamaciones (como las del incidente del 3 de noviembre) y la verificación de que la cuenta origen pertenece a quien la mueve.
+- **Alternativas consideradas:**
+  - **Solo `X-Cliente-Id`, como dice el contrato:** es lo más rápido, pero la identidad no se verifica y cualquiera puede suplantar a otro cliente.
+  - **Solo JWT y quitar la cabecera:** es más limpio, pero rompe el contrato del enunciado y los clientes existentes.
+  - **Sesión con cookie:** exige protección CSRF y estado en el servidor, lo que no encaja con app y portal consumiendo la misma API.
+  - **IdP real (Keycloak o Entra ID):** es lo correcto en producción, pero requiere infraestructura que no cabe en 120 minutos.
+- **Decisión:** **OAuth2 Resource Server con JWT** (Spring Security), **sin quitar `X-Cliente-Id`**:
+  - Toda petición exige `Authorization: Bearer <jwt>`. El servidor valida la firma, la expiración y el emisor; si alguno falla, responde 401 `NO_AUTENTICADO`.
+  - El `sub` del token es el cliente autenticado y **debe coincidir con `X-Cliente-Id`**; si no coincide, responde 403 `NO_AUTORIZADO`. El token prueba quién es el usuario y la cabecera, exigida por el contrato, declara en nombre de quién opera. Mientras haya un usuario por cliente deben ser iguales; más adelante, la comparación sirve de punto para la delegación (un usuario de empresa que opera la cuenta de su empresa).
+  - El `clienteId` verificado es el que llega al caso de uso y queda guardado en `transferencia.cliente_id` y en el log de cada operación. **Toda transacción queda atribuida a una identidad autenticada.**
+  - En desarrollo, `POST /auth/token` emite tokens HS256 de 15 minutos y reemplaza al IdP. Se activa con `app.jwt.emisor-dev=true` y el secreto se lee de `APP_JWT_SECRETO`.
+  - En la web, el token vive **solo en memoria** (un signal), nunca en `localStorage` ni en `sessionStorage`. El interceptor agrega `Authorization` y `X-Cliente-Id` a cada llamada a la API.
+- **Por qué:** identificar cada transacción con un usuario verificado es un requisito de negocio y regulatorio, no un detalle técnico. Sin eso, el registro de cinco años no prueba nada y la regla "la cuenta origen debe pertenecer al cliente" (403) se puede evadir cambiando una cabecera. Mantener `X-Cliente-Id` respeta el contrato pedido y agrega una segunda verificación.
+- **Consecuencias y trade-offs:**
+  - El emisor de desarrollo no pide contraseña. **Nunca debe habilitarse fuera de local**; en producción se apaga y se configura `issuer-uri` del IdP con RS256 y PKCE en la web (RIESGOS R-02).
+  - HS256 usa un secreto compartido: sirve para un solo servicio, pero en producción conviene una firma asimétrica (RS256) con las claves publicadas por el IdP (JWKS).
+  - Un token en memoria se pierde al recargar la página; la web pide uno nuevo al iniciar.
+  - Sin refresh token: cuando el token expira a los 15 minutos, hay que volver a autenticarse.
+- **Dónde se ve:** `SeguridadConfig.java` (cadena de filtros, validación del JWT, filtro `ClienteCoincideConToken`, CORS), `TokenDesarrolloController.java`, `application.yml` (`app.jwt.*`), `frontend/src/app/core/session/sesion-cliente.ts`, `core/interceptors/cliente-id.interceptor.ts`. Pruebas: `sinTokenResponde401AunqueTraigaLaCabecera`, `tokenDeOtroClienteQueLaCabeceraResponde403`, `tokenValidoSinCabeceraResponde401`, `emisorDeDesarrolloEntregaUnTokenQueLaApiAcepta`; en la web, `transferir.spec.ts` verifica que se envían `Authorization` y `X-Cliente-Id`.
+
 ## Qué probé y qué no
 
 ## Lo que dejé fuera y por qué
 
 ## Si tuviera más tiempo
+- Prueba de arquitectura con ArchUnit que falle si `dominio` o `aplicacion` importan `org.springframework` o `jakarta.persistence` (D-10).

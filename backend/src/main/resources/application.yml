@@ -27,3 +27,9 @@ server:
 app:
   cors:
     allowed-origin: http://localhost:4200
+  jwt:
+    # OAuth2 Resource Server (JWT HS256). En producción: IdP del banco con RS256 (issuer-uri) y emisor-dev=false.
+    emisor: banco-andino-dev
+    secreto: ${APP_JWT_SECRETO:solo-desarrollo-cambiar-en-produccion-0123456789abcdef}
+    vigencia: PT15M
+    emisor-dev: true   # habilita POST /auth/token (sustituto del IdP, solo local)
