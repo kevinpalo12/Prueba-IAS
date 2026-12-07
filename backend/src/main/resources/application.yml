@@ -1,0 +1,24 @@
+spring:
+  application:
+    name: transferencias
+  datasource:
+    # H2 en archivo (persistencia en disco, no en memoria). MODE=MariaDB para acercar el SQL al motor de producción.
+    url: jdbc:h2:file:./data/transferencias;MODE=MariaDB;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1
+    username: sa
+    password: ""
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate   # el esquema lo gobierna Flyway, no Hibernate
+  flyway:
+    enabled: true
+
+server:
+  port: 8080
+  error:
+    include-message: never
+    include-stacktrace: never
+
+app:
+  cors:
+    allowed-origin: http://localhost:4200
